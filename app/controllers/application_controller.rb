@@ -52,10 +52,12 @@ class ApplicationController < ActionController::Base
   # Clerk Account Portal at accounts.bloombilt.com instead of the local Devise
   # sign-in page. ClerkDeviseBridge has already attempted to sign them in via
   # the apex __session cookie by this point; if user_signed_in? is still false
-  # we hand off to Clerk. Devise's password form at /users/sign_in stays
-  # reachable directly as emergency access.
+  # we hand off to Clerk, unless they're signed in to Clerk and the bridge
+  # turned them away. Devise's password form at /users/sign_in stays reachable
+  # directly as emergency access.
   def authenticate_user!(_opts = {})
     return if user_signed_in?
+    return render_clerk_rejection if clerk_rejection
 
     redirect_to "#{ACCOUNT_PORTAL_SIGN_IN_URL}?redirect_url=#{CGI.escape(request.original_url)}",
                 allow_other_host: true

@@ -38,6 +38,7 @@ class DashboardController < ApplicationController
 
   def maybe_render_landing
     return if signed_in?
+    return render_clerk_rejection if clerk_rejection
 
     render 'pages/landing'
   end

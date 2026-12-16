@@ -1,15 +1,24 @@
 # frozen_string_literal: true
 
 # Bridges Clerk's apex-cookie SSO into Devise. When a request arrives with a
-# valid Clerk session JWT belonging to the Bloombilt Staff org, find or
-# auto-provision the matching Devise User and call sign_in so the rest of the
-# app (which authorizes via Devise + CanCanCan) sees the request as
+# valid Clerk session JWT belonging to a member of the Bloombilt Staff org,
+# find or auto-provision the matching Devise User and call sign_in so the rest
+# of the app (which authorizes via Devise + CanCanCan) sees the request as
 # authenticated. Devise's password login at /users/sign_in is preserved as
 # emergency access.
+#
+# A Clerk session the bridge turns away is remembered in clerk_rejection, so
+# authenticate_user! can answer 403 instead of sending a signed-in user back to
+# the Account Portal, which would send them straight back here.
 module ClerkDeviseBridge
   extend ActiveSupport::Concern
 
-  STAFF_ORG_SLUG = 'bloombilt-staff'
+  REJECTION_MESSAGES = {
+    not_staff: "Your Bloombilt account isn't in the Bloombilt Staff organization.",
+    clerk_unavailable: "Clerk didn't return your Bloombilt account. Reload in a minute.",
+    no_email: 'Your Bloombilt account has no email address.',
+    not_provisioned: "Your Bloombilt account's email isn't on the DocuSeal admin list."
+  }.freeze
 
   included do
     before_action :sign_in_from_clerk_session, unless: :devise_controller?
@@ -17,46 +26,52 @@ module ClerkDeviseBridge
 
   private
 
+  attr_reader :clerk_rejection
+
   def sign_in_from_clerk_session
     return if user_signed_in?
     # config/initializers/clerk.rb excludes the signing routes, so there's no
     # Clerk session to read on them.
     return if request.env['clerk.excluded_route']
+    return unless clerk.user?
+
+    return reject_clerk_session(:not_staff) unless ClerkStaff.member?(user_id: clerk.user_id,
+                                                                      active_org_slug: clerk_active_org_slug)
 
     clerk_user = safe_clerk_user
-    return unless clerk_user
-
-    return unless clerk_active_org_slug == STAFF_ORG_SLUG
+    return reject_clerk_session(:clerk_unavailable) unless clerk_user
 
     email = primary_email(clerk_user)
-    return unless email
+    return reject_clerk_session(:no_email) unless email
 
     user = User.active.find_by(email: email) || provision_user_for_clerk(email, clerk_user)
-    return unless user
+    return reject_clerk_session(:not_provisioned) unless user
 
     sign_in(user, store: true)
+  end
+
+  def reject_clerk_session(reason)
+    Rails.logger.warn("[clerk-bridge] rejected Clerk user #{clerk.user_id}: #{reason}")
+
+    @clerk_rejection = reason
+  end
+
+  def render_clerk_rejection
+    render 'errors/clerk_rejected', layout: false, formats: :html, status: :forbidden,
+                                    locals: { message: REJECTION_MESSAGES.fetch(clerk_rejection) }
+  end
+
+  # The slug is a signed session claim, so this costs no API call. Don't swap in
+  # clerk.organization: clerk-sdk-ruby 7.0.0 still fetches it with
+  # organizations.get(org_id:), and that method only takes organization_id:.
+  def clerk_active_org_slug
+    clerk.session['org_slug']
   end
 
   def safe_clerk_user
     clerk.user
   rescue StandardError => e
     Rails.logger.warn("[clerk-bridge] reading clerk.user failed: #{e.class}: #{e.message}")
-    nil
-  end
-
-  # clerk-sdk-ruby 5.1.3's Clerk::Proxy#organization is broken: fetch_org calls
-  # organizations.get(org_id:) but the API method's keyword is organization_id:,
-  # so clerk.organization raises ArgumentError for every org-scoped session
-  # (which 500s every page once there's a Clerk cookie but no Devise session,
-  # e.g. right after sign-out). Resolve the active org's slug ourselves with the
-  # correct keyword, reading org_id from the session claims, and fail closed.
-  def clerk_active_org_slug
-    org_id = clerk.organization_id
-    return nil unless org_id
-
-    Clerk::SDK.new.organizations.get(organization_id: org_id).organization&.slug
-  rescue StandardError => e
-    Rails.logger.warn("[clerk-bridge] reading clerk organization failed: #{e.class}: #{e.message}")
     nil
   end
 
